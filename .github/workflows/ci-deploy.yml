@@ -1,3 +1,10 @@
+# CI / déploiement du front L-WIFI sur le VPS (ISPConfig + Apache, même serveur que Kin Factures).
+# À chaque push sur main : tests, build de production ; puis, si le VPS est configuré,
+# envoi de dist/lwifi-web/browser/ dans /var/www/<domaine>/web/.
+# Le front appelle l'API sur /api (même domaine) : aucune variable ni clé au build.
+#
+# Secrets : VPS_USER (utilisateur SSH ISPConfig du site), VPS_SSH_KEY (clé privée, brute ou base64)
+# Variable : LWIFI_DOMAIN (domaine du site). Tant qu'elle est vide, pas de déploiement.
 name: Web — CI / déploiement
 
 on:
@@ -30,57 +37,63 @@ jobs:
       - run: npx ng test --watch=false
       - run: npx ng build --configuration production
 
-      - name: Archive de la release
-        run: tar -czf web-release.tar.gz -C dist/lwifi-web browser
-
       - uses: actions/upload-artifact@v4
         with:
-          name: web-release
-          path: |
-            web-release.tar.gz
-            deploy/remote-deploy.sh
+          name: web-dist
+          path: dist/lwifi-web/browser/
+          include-hidden-files: true
           retention-days: 7
 
   deploy:
     name: Déploiement VPS
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.LWIFI_DOMAIN != ''
     runs-on: ubuntu-24.04
-    environment: production
+    concurrency:
+      group: deploy-lwifi-web-production
+      cancel-in-progress: false
     env:
-      APP_DIR: ${{ vars.WEB_APP_DIR || '/var/www/lwifi/web' }}
-      SSH_PORT: ${{ secrets.VPS_PORT || '22' }}
+      VPS_IP: 213.156.134.135
+      # Empreinte publique du serveur, vérifiée sur le VPS
+      # (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub : SHA256:Vb3RdahXT2S+NRntQSQA4OE6B1q1ZxqczfH6D3KPG08)
+      VPS_HOST_KEY: 213.156.134.135 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAlkGg2RTwrMWYvWHFB2o+ZJQjwvClFYt1g1InX/YyPc
+      WEB_DIR: /var/www/${{ vars.LWIFI_DOMAIN }}/web
+      SITE_URL: https://${{ vars.LWIFI_DOMAIN }}/
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: web-release
+          name: web-dist
+          path: browser
 
-      - name: Clé SSH
+      - name: Vérification du build
+        run: test -f browser/index.html && test -f browser/.htaccess
+
+      - name: Préparation de la connexion SSH
         env:
-          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-          HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
         run: |
           install -m 700 -d ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
-          chmod 600 ~/.ssh/id_deploy
-          if [ -n "$KNOWN_HOSTS" ]; then
-            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          if printf '%s' "$VPS_SSH_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+            printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
           else
-            echo "::warning::VPS_KNOWN_HOSTS non défini, empreinte récupérée par ssh-keyscan"
-            ssh-keyscan -p "$SSH_PORT" "$HOST" > ~/.ssh/known_hosts
+            printf '%s' "$VPS_SSH_KEY" | tr -d '\r\n ' | base64 -d > ~/.ssh/id_ed25519
           fi
+          chmod 600 ~/.ssh/id_ed25519
+          echo "$VPS_HOST_KEY" > ~/.ssh/known_hosts
+          ssh-keygen -y -f ~/.ssh/id_ed25519 > /dev/null && echo "Clé de déploiement lisible"
 
-      - name: Envoi et installation
+      # --delete retire les fichiers des builds précédents ; les dossiers stats/ et error/ d'ISPConfig sont conservés.
+      - name: Envoi sur le VPS
         env:
-          HOST: ${{ secrets.VPS_HOST }}
-          USER: ${{ secrets.VPS_USER }}
+          VPS_USER: ${{ secrets.VPS_USER }}
         run: |
-          RELEASE_ID="$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
-          SSH="ssh -i ~/.ssh/id_deploy -p $SSH_PORT -o BatchMode=yes"
-          $SSH "$USER@$HOST" "mkdir -p '$APP_DIR/releases' '$APP_DIR/incoming'"
-          scp -i ~/.ssh/id_deploy -P "$SSH_PORT" -o BatchMode=yes \
-            web-release.tar.gz "$USER@$HOST:$APP_DIR/incoming/$RELEASE_ID.tar.gz"
-          scp -i ~/.ssh/id_deploy -P "$SSH_PORT" -o BatchMode=yes \
-            deploy/remote-deploy.sh "$USER@$HOST:$APP_DIR/incoming/remote-deploy.sh"
-          $SSH "$USER@$HOST" "APP_DIR='$APP_DIR' bash '$APP_DIR/incoming/remote-deploy.sh' '$RELEASE_ID' '$APP_DIR/incoming/$RELEASE_ID.tar.gz'"
+          rsync -rltz --delete --chmod=D755,F644 \
+            --exclude=/stats --exclude=/error \
+            browser/ "$VPS_USER@$VPS_IP:$WEB_DIR/"
+
+      - name: Contrôle
+        run: curl -fsS -o /dev/null -w "HTTP %{http_code}\n" "$SITE_URL"
+
+      - name: Nettoyage de la clé
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519

@@ -1,0 +1,21 @@
+# Apache (ISPConfig) : les routes Angular (/clients, /abonnements…) renvoient index.html.
+# /api est relayé vers l'API par les « Apache Directives » du site et n'est jamais réécrit ici.
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^api(/|$) - [L]
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+  RewriteRule ^ index.html [L]
+</IfModule>
+
+<IfModule mod_headers.c>
+  # index.html jamais mis en cache : chaque déploiement est vu immédiatement.
+  <FilesMatch "^index\.html$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+  # Fichiers générés par Angular (nom haché) : cache long.
+  <FilesMatch "-[A-Z0-9]{8}\.(js|css)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+</IfModule>
